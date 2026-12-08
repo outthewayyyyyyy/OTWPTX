@@ -3,6 +3,7 @@
 Decryption is ported from ptformat (https://github.com/zamaudio/ptformat, LGPL-2.1+).
 """
 import os
+from collections import Counter
 import struct
 import sys
 import unicodedata
@@ -94,9 +95,12 @@ def file_table(plain):
 
             files, seen = [], set()
             for kind, parent, name in entries:
-                if kind == 2 and name.lower().endswith(AUDIO_EXT) and name not in seen:
-                    seen.add(name)
-                    files.append((name, path(parent)))
+                if kind == 2 and name.lower().endswith(AUDIO_EXT):
+                    parts = path(parent)
+                    key = (name, tuple(parts))
+                    if key not in seen:
+                        seen.add(key)
+                        files.append((name, parts))
             # the session folder is the one 'Audio Files' sits in
             session = next((path(p) for k, p, n in entries if k == 1 and n == 'Audio Files'), [])
             return files, session
@@ -112,48 +116,110 @@ def _real_path(parts):
         root = vol if vol.endswith(('\\', ':')) else None
         return os.path.join(root, *rest) if root else None
     # /Volumes/<boot disk> is a link to / on macOS
-    return os.path.join('/Volumes', vol, *rest)
+    return os.path.join('/Volumes', vol, *rest) if _safe_component(vol) else None
+
+
+def _portable_key(name):
+    return unicodedata.normalize('NFC', name).casefold()
+
+
+def _walk_files(folder, skip=SKIP_DIRS):
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith('.'))
+        for name in sorted(names):
+            if not name.startswith('.'):
+                yield os.path.join(root, name)
 
 
 def _index(folder, skip=SKIP_DIRS):
-    """Map NFC filename -> path for every file under folder."""
+    """Keep all candidates rather than silently picking the first basename."""
     found = {}
-    for root, dirs, names in os.walk(folder):
-        dirs[:] = [d for d in dirs if d not in skip and not d.startswith('.')]
-        for n in names:
-            if not n.startswith('.'):  # .DS_Store, ._ AppleDouble files
-                found.setdefault(unicodedata.normalize('NFC', n), os.path.join(root, n))
+    for path in _walk_files(folder, skip):
+        found.setdefault(_portable_key(os.path.basename(path)), []).append(path)
     return found
 
 
+def _distinct(paths):
+    return list({os.path.normcase(os.path.realpath(p)): p for p in paths}.values())
+
+
+def _safe_component(part):
+    return bool(part) and part not in ('.', '..') and not any(c in part for c in '/\\:')
+
+
+def _parent_suffix(path, stored_parts):
+    actual = os.path.normpath(os.path.dirname(path)).split(os.sep)
+    count = 0
+    # The first stored component is the original volume, not a directory.
+    for left, right in zip(reversed(actual), reversed(stored_parts[1:])):
+        if _portable_key(left) != _portable_key(right):
+            break
+        count += 1
+    return count
+
+
 def resolve(session_dir, files, session_parts, extra_dirs=()):
-    """Find each audio file on disk. Returns (found {name: path}, missing [names])."""
-    audio_dir = os.path.join(session_dir, 'Audio Files')
-    local = _index(audio_dir) if os.path.isdir(audio_dir) else {}
+    """Return archive-relative audio paths and readable labels for unresolved references."""
+    counts = Counter(_portable_key(name) for name, _ in files)
     whole = None
-    extra = [_index(d, skip=()) for d in extra_dirs]
     found, missing = {}, []
-    for name, parts in files:
-        cands = []
-        # stored relative to the session folder (session may have moved)
-        n = len(session_parts)
-        if session_parts and parts[:n] == session_parts:
-            cands.append(os.path.join(session_dir, *parts[n:], name))
-        cands.append(local.get(name))
-        real = _real_path(parts)
-        if real:
-            cands.append(os.path.join(real, name))
-        hit = next((c for c in cands if c and os.path.isfile(c)), None)
-        if not hit:
-            if whole is None:
-                whole = _index(session_dir)
-            # ponytail: name-only match outside the stored path; add size/length check if wrong files get picked
-            hit = whole.get(name) or next((x[name] for x in extra if name in x), None)
-        if hit:
-            found[name] = hit
+    selected = set()
+    deferred = []
+    n = len(session_parts)
+
+    # Resolve every exact path before trying to match any relocated references.
+    for i, (name, parts) in enumerate(files):
+        hit = None
+        if _safe_component(name) and all(_safe_component(p) for p in parts[1:]):
+            if session_parts and parts[:n] == session_parts:
+                candidate = os.path.join(session_dir, *parts[n:], name)
+                if os.path.isfile(candidate):
+                    hit = candidate
+            if hit is None:
+                real = _real_path(parts)
+                if real:
+                    candidate = os.path.join(real, name)
+                    if os.path.isfile(candidate):
+                        hit = candidate
+        if hit is not None:
+            identity = os.path.normcase(os.path.realpath(hit))
+            if identity not in selected:
+                selected.add(identity)
+                found[i] = hit
+                continue
+        deferred.append(i)
+
+    proposed = {}
+    for i in deferred:
+        name, parts = files[i]
+        key = _portable_key(name)
+        if whole is None:
+            whole = [_index(session_dir), *(_index(d, skip=()) for d in extra_dirs)]
+        paths = [p for p in _distinct(p for index in whole for p in index.get(key, ()))
+                 if os.path.normcase(os.path.realpath(p)) not in selected]
+        ranked = [(_parent_suffix(p, parts), p) for p in paths]
+        score = max((rank for rank, _ in ranked), default=0)
+        best = [p for rank, p in ranked if rank == score]
+        if _safe_component(name) and len(best) == 1 and (score > 0 or counts[key] == 1):
+            proposed[i] = best[0]
+
+    claims = Counter(os.path.normcase(os.path.realpath(p)) for p in proposed.values())
+    for i in deferred:
+        name, parts = files[i]
+        hit = proposed.get(i)
+        if hit is not None and claims[os.path.normcase(os.path.realpath(hit))] == 1:
+            found[i] = hit
         else:
-            missing.append(name)
-    return found, missing
+            missing.append('/'.join([*parts, name]) if counts[_portable_key(name)] > 1 else name)
+
+    archive = {}
+    for i, hit in sorted(found.items()):
+        name, _ = files[i]
+        if counts[_portable_key(name)] > 1:
+            # Keep the original basename so Pro Tools can relink by name and ID.
+            name = f'OTW Same-Name Audio/{i + 1}/{name}'
+        archive[name] = hit
+    return archive, missing
 
 
 def scan(ptx_path, extra_dirs=()):
@@ -170,7 +236,8 @@ def scan(ptx_path, extra_dirs=()):
             raise ValueError('no audio files listed')
     except (ValueError, struct.error):
         audio_dir = os.path.join(session_dir, 'Audio Files')
-        return _index(audio_dir) if os.path.isdir(audio_dir) else {}, [], False
+        return {os.path.relpath(p, audio_dir).replace(os.sep, '/'): p
+                for p in _walk_files(audio_dir)}, [], False
     found, missing = resolve(session_dir, files, session_parts, extra_dirs)
     return found, missing, True
 

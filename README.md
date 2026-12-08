@@ -10,7 +10,7 @@ Drop in a Pro Tools session (`.ptx`) and OTW PTX packs everything the engineer n
 - every audio file the session actually uses, even ones stored outside the session folder (unused takes are left out, so the zip stays small)
 - the `Bounced Files` folder
 
-It's the same as Pro Tools' **File → Save Copy In… → "Audio Files"** and then zipping the folder, minus the clicking around. Works on Mac and Windows, and you don't need Pro Tools open.
+It works on Mac and Windows without opening Pro Tools. Same-named source files go into separate subfolders to keep their original filenames intact. If Pro Tools reports offline audio after extracting the ZIP, use its Relink window to search the extracted Audio Files folder by **Name and File ID**.
 
 ## Download
 
